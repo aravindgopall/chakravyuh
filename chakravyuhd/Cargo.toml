@@ -1,0 +1,20 @@
+[package]
+name = "chakravyuhd"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+tower.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+
+[[bin]]
+name = "chakravyuhd"
+path = "src/main.rs"

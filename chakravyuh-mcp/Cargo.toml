@@ -1,0 +1,17 @@
+[package]
+name = "chakravyuh-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+chakravyuh-client.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

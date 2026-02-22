@@ -1,0 +1,102 @@
+{
+  "name": "chakravyuh-mcp",
+  "description": "Chakravyuh MCP Server for Claude Desktop",
+  "version": "0.1.0",
+  "schemaVersion": "1",
+  "author": "Chakravyuh Team",
+  "license": "MIT",
+  "homepage": "https://github.com/acreed/chakravyuh",
+  "command": {
+    "path": "chakravyuh-mcp",
+    "args": [
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "3000",
+      "--daemon-host",
+      "127.0.0.1",
+      "--daemon-port",
+      "9090"
+    ]
+  },
+  "tools": [
+    {
+      "name": "chakravyuh.run_action",
+      "description": "Execute an action in the workspace and create a checkpoint snapshot",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Command and arguments to execute"
+          },
+          "cpu_percent": {
+            "type": "integer",
+            "description": "CPU limit as percentage (optional)"
+          },
+          "mem_mb": {
+            "type": "integer",
+            "description": "Memory limit in MB (optional)"
+          },
+          "pids": {
+            "type": "integer",
+            "description": "Process ID limit (optional)"
+          },
+          "message": {
+            "type": "string",
+            "description": "Custom message for this action (optional)"
+          }
+        },
+        "required": ["command"]
+      }
+    },
+    {
+      "name": "chakravyuh.checkout_snapshot",
+      "description": "Restore the workspace to a specific snapshot",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "snapshot_id": {
+            "type": "string",
+            "description": "ID of the snapshot to restore"
+          }
+        },
+        "required": ["snapshot_id"]
+      }
+    },
+    {
+      "name": "chakravyuh.diff_snapshots",
+      "description": "Get the diff between two snapshots",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "from_id": {
+            "type": "string",
+            "description": "Source snapshot ID (optional)"
+          },
+          "to_id": {
+            "type": "string",
+            "description": "Target snapshot ID (optional)"
+          }
+        }
+      }
+    },
+    {
+      "name": "chakravyuh.list_snapshots",
+      "description": "List all snapshots in the workspace",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "chakravyuh.get_status",
+      "description": "Get the current status of the daemon",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ]
+}
