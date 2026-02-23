@@ -5,7 +5,6 @@ mod tests {
 
     #[test]
     fn test_daemon_args_defaults() {
-        // Test that DaemonArgs can be created with defaults
         let args = DaemonArgs {
             host: "127.0.0.1".to_string(),
             port: 9090,
@@ -53,5 +52,18 @@ mod tests {
             };
             assert_eq!(args.port, *port);
         }
+    }
+
+    #[test]
+    fn test_invalid_socket_address() {
+        let args = DaemonArgs {
+            host: "invalid host with spaces".to_string(),
+            port: 9090,
+            root: None,
+        };
+
+        // Socket parse should fail with invalid host
+        let addr_str = format!("{}:{}", args.host, args.port);
+        assert!(addr_str.parse::<std::net::SocketAddr>().is_err());
     }
 }

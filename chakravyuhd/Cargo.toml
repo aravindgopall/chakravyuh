@@ -14,6 +14,7 @@ chrono.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
 clap.workspace = true
+chakravyuh-core.workspace = true
 
 [[bin]]
 name = "chakravyuhd"

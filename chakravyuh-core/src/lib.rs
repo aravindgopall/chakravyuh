@@ -3,10 +3,14 @@
 //! Provides the core functionality for checkpointed workspace management.
 
 pub mod cgroup;
+pub mod config;
 pub mod fs;
+pub mod output;
 pub mod store;
 pub mod types;
 
+pub use config::Config;
+pub use output::*;
 pub use store::Chakravyuh;
 pub use types::Limits;
 

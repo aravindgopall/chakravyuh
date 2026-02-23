@@ -45,3 +45,9 @@ pub struct ActionRecord {
     pub new_snapshot: Uuid,
     pub delta: Option<super::diff::DeltaSummary>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotIndex {
+    pub snapshot_id: Uuid,
+    pub file_hashes: HashMap<String, String>, // path -> sha256 hash
+}

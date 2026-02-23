@@ -1,1 +1,26 @@
-target/*
+# Rust
+target/
+Cargo.lock
+**/*.rs.bk
+*.pdb
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+.project
+.settings/
+
+# Test
+/tmp/
+.test_workspace/
+
+# Checkravyuh stores (local workspace data)
+.chakravyuh/
+
+# OS
+.DS_Store
+Thumbs.db

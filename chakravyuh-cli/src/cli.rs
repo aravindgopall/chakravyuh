@@ -8,6 +8,10 @@ pub struct RootArgs {
     #[arg(long)]
     pub root: Option<std::path::PathBuf>,
 
+    /// Workspace directory (alias for --root)
+    #[arg(long, value_name = "DIR")]
+    pub workspace: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     pub cmd: Cmd,
 }
@@ -15,25 +19,42 @@ pub struct RootArgs {
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
     /// Initialize .chakravyuh store in workspace
-    Init,
+    Init {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Run a command as an "action" and create a checkpoint
     Run {
         #[command(flatten)]
         limits: LimitsCli,
+        
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+        
         /// Command after `--`, e.g. `chakravyuh run -- bash -lc "echo hi"`
         #[arg(required = true, trailing_var_arg = true)]
         cmd: Vec<String>,
     },
 
     /// Show current HEAD snapshot and basic info
-    Status,
+    Status {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Show recent actions
     Log {
         /// Number of entries
         #[arg(long, default_value_t = 20)]
         n: usize,
+        
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show diff between HEAD and its parent, or diff for a specific snapshot
@@ -41,6 +62,10 @@ pub enum Cmd {
         /// Snapshot id (UUID). If omitted: diff for HEAD vs parent.
         #[arg(long)]
         snapshot: Option<String>,
+        
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Restore workspace to a snapshot
@@ -63,6 +88,18 @@ pub enum Cmd {
 
     /// Garbage collect unreferenced blobs (simple)
     Gc,
+
+    /// Print HEAD snapshot UUID (git-like)
+    Head,
+
+    /// Show detailed snapshot information
+    Show {
+        /// Snapshot id (UUID)
+        snapshot: String,
+    },
+
+    /// List pending deletes
+    PendingDeletes,
 }
 
 #[derive(Args, Debug, Clone)]

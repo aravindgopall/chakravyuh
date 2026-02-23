@@ -6,16 +6,66 @@
 - **Reversible deletions** (delete requires explicit approval to become permanent)
 - **Best-effort resource limits** on Linux via **cgroups v2** (CPU/memory/pids)
 
-> ⚠️ Security note: chakravyuh provides *versioning, recovery, and auditing* of workspace changes.  
+> ⚠️ **Status:** v0.1 MVP — CLI and MCP fully functional, HTTP daemon partially stubbed. See [Open Source Readiness Review](docs/OPEN_SOURCE_REVIEW.md) for what needs work before public release.
+
+> ⚠️ **Security note:** chakravyuh provides *versioning, recovery, and auditing* of workspace changes.  
 > It is **not yet a hardened sandbox boundary** (no namespaces/seccomp/microVM isolation in v0.1).  
 > If you want stronger isolation today, run chakravyuh inside a container/VM.
 
 ---
 
+## Getting Started: Pick Your Path
+
+### ⚠️ **Important for Agents**
+
+If you're using chakravyuh with **autonomous agents** (Claude, AutoGPT, LangChain, etc.), they must be configured to run commands **through** chakravyuh, not directly. Otherwise, you get no checkpointing.
+
+**→ See [Agent Integration Guide](docs/AGENT_INTEGRATION.md) for how to set this up.**
+
+---
+
+### 🚀 **Easiest: CLI (3 commands)**
+Just want to use it locally? This is the simplest way:
+
+```bash
+cargo build --release
+./target/release/chakravyuh init
+./target/release/chakravyuh run -- bash -lc "echo hi > a.txt"
+```
+
+**→ Jump to [Quick Start](#quick-start) below for full CLI walkthrough**
+
+---
+
+### For Different Use Cases
+
+- **🤖 Claude Desktop / VS Code Copilot users**  
+  Integrate chakravyuh as an MCP server to use it with AI assistants directly.  
+  **→ See [Integration Quick Start](docs/integration/QUICKSTART.md)**
+
+- **💻 Developers / Script Writers**  
+  Use the HTTP daemon to integrate with scripts, containers, or Kubernetes.  
+  **→ See [Integration Guide](docs/INTEGRATION_GUIDE.md) for daemon + CLI combo**
+
+- **🦀 Rust Developers**  
+  Use chakravyuh as a library in your Rust applications.  
+  **→ See [Rust Client Example](examples/client_usage.rs) and [Integration Guide](docs/INTEGRATION_GUIDE.md#scenario-c-rust-application-with-library)**
+
+- **☸️ Kubernetes / Container Users**  
+  Run chakravyuh in your container deployments.  
+  **→ See [Kubernetes Example](docs/INTEGRATION_GUIDE.md#scenario-d-kubernetes-job)**
+
+**→ Not sure which path is right for you?** See **[Integration Overview](docs/integration/OVERVIEW.md)** for a full comparison.
+
+---
+
 ## Documentation
 
+- **[Agent Integration Guide](docs/AGENT_INTEGRATION.md)** — **⭐ START HERE** — How to configure agents (Claude, Python, Node.js, etc.) to use chakravyuh for checkpointing
+- **[Integration Overview](docs/integration/OVERVIEW.md)** — Choose your integration path (CLI, AI assistants, HTTP daemon, library, containers)
 - **[Project Structure](docs/PROJECT_STRUCTURE.md)** — Architecture, crate layout, and module organization
-- **[Integration Guide](docs/INTEGRATION_GUIDE.md)** — How to integrate chakravyuh in various scenarios (CLI, daemon, library, MCP, containers)
+- **[Integration Guide](docs/INTEGRATION_GUIDE.md)** — Deep dive into each integration scenario
+- **[Integration Quick Start](docs/integration/QUICKSTART.md)** — Setup guides for Claude Desktop and VS Code Copilot
 - **[MCP Implementation](docs/MCP_IMPLEMENTATION.md)** — Claude Desktop integration and tool specifications
 - **[Contributing](docs/CONTRIBUTING.md)** — Development guidelines and contribution process
 
@@ -118,6 +168,86 @@ On Linux with cgroups v2 permissions, you can apply limits per action:
 ```
 
 If chakravyuh cannot create/manage cgroups (e.g., no permission), it will warn and run without enforced limits.
+
+---
+
+## Configuration
+
+Chakravyuh can be configured via environment variables or command-line flags. Here's an example configuration file (YAML format for reference):
+
+```yaml
+# chakravyuh-config.yaml
+# Chakravyuh Daemon Configuration
+
+# Server Settings
+server:
+  host: "127.0.0.1"          # Bind address (use 0.0.0.0 for external access)
+  port: 9090                 # HTTP server port
+  read_timeout_s: 30         # Request read timeout in seconds
+  write_timeout_s: 30        # Response write timeout in seconds
+
+# Workspace Settings
+workspace:
+  root: "/tmp/workspace"     # Root directory for workspace operations
+  store_path: ".chakravyuh"  # Path to checkpoint store (relative to workspace root)
+  max_snapshots: 1000        # Maximum snapshots to keep before cleanup
+  gc_interval_s: 3600        # Garbage collection interval in seconds
+
+# Resource Limits (applied to all runs unless overridden)
+resource_limits:
+  cpu_percent: 80            # CPU limit (percentage)
+  mem_mb: 2048               # Memory limit in MB
+  pids: 256                  # Max child processes
+  timeout_s: 300             # Command timeout in seconds
+
+# Logging
+logging:
+  level: "info"              # Log level: debug, info, warn, error
+  format: "json"             # Output format: json or text
+  file: null                 # Log file path (null = stdout)
+
+# Storage
+storage:
+  cas_dir: ".chakravyuh/cas" # Content-addressed storage directory
+  blob_compress: true        # Enable blob compression
+  max_blob_size_mb: 1024     # Maximum individual blob size
+
+# Security
+security:
+  enable_auth: false         # Enable API authentication (future)
+  api_key: null              # API key for authentication
+  cors_allowed_origins:      # CORS allowed origins
+    - "http://localhost:3000"
+    - "http://localhost:9090"
+
+# Features
+features:
+  enable_audit_log: true     # Log all operations
+  enable_cgroups: true       # Use cgroups for resource limits (Linux only)
+  enable_snapshots: true     # Enable checkpointing
+  enable_diff: true          # Enable diff computation
+```
+
+### Using Configuration
+
+**Via environment variables:**
+```bash
+export CHAKRAVYUH_HOST=0.0.0.0
+export CHAKRAVYUH_PORT=9090
+export CHAKRAVYUH_ROOT=/workspace
+./target/release/chakravyuhd
+```
+
+**Via command-line flags:**
+```bash
+./target/release/chakravyuhd \
+  --host 0.0.0.0 \
+  --port 9090 \
+  --root /workspace \
+  --log-level info
+```
+
+**Priority order:** CLI flags > Environment variables > Config file defaults
 
 ---
 
@@ -373,6 +503,157 @@ spec:
   volumes:
   - name: workspace
     emptyDir: {}
+```
+
+---
+
+## Example YAML Configuration Files
+
+### Daemon Service Configuration
+
+```yaml
+# chakravyuh-service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: chakravyuh-service
+  namespace: default
+spec:
+  selector:
+    app: chakravyuh
+  ports:
+  - name: http
+    protocol: TCP
+    port: 9090
+    targetPort: 9090
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chakravyuh-deployment
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: chakravyuh
+  template:
+    metadata:
+      labels:
+        app: chakravyuh
+    spec:
+      containers:
+      - name: chakravyuhd
+        image: chakravyuh:latest
+        imagePullPolicy: Always
+        ports:
+        - name: http
+          containerPort: 9090
+        env:
+        - name: CHAKRAVYUH_ROOT
+          value: /workspace
+        - name: CHAKRAVYUH_HOST
+          value: "0.0.0.0"
+        - name: CHAKRAVYUH_PORT
+          value: "9090"
+        volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: http
+          initialDelaySeconds: 10
+          periodSeconds: 10
+      volumes:
+      - name: workspace
+        persistentVolumeClaim:
+          claimName: chakravyuh-pvc
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: chakravyuh-pvc
+  namespace: default
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+```
+
+### Agent + Chakravyuh Pod Configuration
+
+```yaml
+# agent-pod.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ml-agent-with-checkpoints
+  labels:
+    app: ml-agent
+spec:
+  serviceAccountName: agent-account
+  containers:
+  - name: chakravyuhd
+    image: chakravyuh:latest
+    ports:
+    - containerPort: 9090
+      name: api
+    env:
+    - name: CHAKRAVYUH_ROOT
+      value: /workspace
+    volumeMounts:
+    - name: workspace
+      mountPath: /workspace
+    - name: cache
+      mountPath: /cache
+    resources:
+      requests:
+        memory: "512Mi"
+        cpu: "500m"
+      limits:
+        memory: "1Gi"
+        cpu: "1000m"
+  
+  - name: agent
+    image: my-agent:latest
+    env:
+    - name: CHAKRAVYUH_API
+      value: http://localhost:9090
+    - name: AGENT_LOG_LEVEL
+      value: "info"
+    volumeMounts:
+    - name: workspace
+      mountPath: /workspace
+    - name: cache
+      mountPath: /cache
+    resources:
+      requests:
+        memory: "1Gi"
+        cpu: "1000m"
+      limits:
+        memory: "2Gi"
+        cpu: "2000m"
+  
+  volumes:
+  - name: workspace
+    emptyDir:
+      sizeLimit: 5Gi
+  - name: cache
+    emptyDir:
+      sizeLimit: 2Gi
+  
+  restartPolicy: OnFailure
 ```
 
 ---

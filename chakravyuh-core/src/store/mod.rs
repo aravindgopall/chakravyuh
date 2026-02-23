@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use cas::Cas;
 use diff::{compute_delta, DeltaSummary};
-use model::{ActionRecord, HeadRef, Snapshot};
+use model::{ActionRecord, HeadRef, Snapshot, SnapshotIndex};
 
 pub struct Chakravyuh {
     root: PathBuf,
@@ -136,6 +136,18 @@ impl Chakravyuh {
     }
 
     pub fn run_action(&mut self, limits: Limits, cmd: Vec<String>) -> Result<()> {
+        // Acquire lock to ensure atomic writes and prevent concurrent run corruption
+        self.acquire_lock().context("failed to acquire lock")?;
+
+        let result = self.run_action_inner(limits, cmd);
+
+        // Release lock regardless of success/failure
+        let _ = self.release_lock();
+
+        result
+    }
+
+    fn run_action_inner(&mut self, limits: Limits, cmd: Vec<String>) -> Result<()> {
         let head = self.read_head()?;
         let before = self.read_snapshot(&head.head)?;
 
@@ -186,7 +198,19 @@ impl Chakravyuh {
 
         // Create after snapshot
         let after_snap = self.snapshot_from_workspace(Some(before.id), &format!("run: {}", cmd.join(" ")))?;
-        self.write_snapshot(&after_snap)?;
+        
+        // Save snapshot index for smart diffing (fast path)
+        let mut index = SnapshotIndex {
+            snapshot_id: after_snap.id,
+            file_hashes: HashMap::new(),
+        };
+        for (path, entry) in &after_snap.tree {
+            index.file_hashes.insert(path.clone(), entry.blob.clone());
+        }
+        self.save_snapshot_index(&index)?;
+
+        // Write snapshot and HEAD atomically (temp file then rename)
+        self.write_snapshot_atomic(&after_snap)?;
         self.write_head(&HeadRef { head: after_snap.id })?;
 
         // Action record with delta summary
@@ -296,21 +320,53 @@ impl Chakravyuh {
         let head = self.read_head()?;
         let mut snap = self.read_snapshot(&head.head)?;
 
-        let tomb = snap.tombstones.get(rel_str)
-            .with_context(|| format!("path not found in tombstones: {rel_str}"))?
-            .clone();
+        // Check if it's a directory path (ends with /)
+        let is_dir = rel_str.ends_with('/');
+        
+        if is_dir {
+            // Directory restore: restore all tombstoned paths under this directory
+            let dir_prefix = rel_str;
+            let mut restored_count = 0;
 
-        // Restore file bytes from blob
-        let bytes = self.cas.get(&tomb.blob)?;
-        let rel = PathBuf::from(rel_str);
-        fs::ensure_parent_dir(&self.root, &rel)?;
-        stdfs::write(self.root.join(&rel), bytes)?;
+            // Collect paths to restore (avoid mutating while iterating)
+            let paths_to_restore: Vec<String> = snap.tombstones
+                .keys()
+                .filter(|p| p.starts_with(dir_prefix))
+                .cloned()
+                .collect();
 
-        // Remove tombstone
-        snap.tombstones.remove(rel_str);
-        self.write_snapshot(&snap)?;
+            for path in paths_to_restore {
+                if let Some(tomb) = snap.tombstones.get(&path) {
+                    let bytes = self.cas.get(&tomb.blob)?;
+                    let rel = PathBuf::from(&path);
+                    fs::ensure_parent_dir(&self.root, &rel)?;
+                    stdfs::write(self.root.join(&rel), bytes)?;
+                    snap.tombstones.remove(&path);
+                    restored_count += 1;
+                }
+            }
 
-        println!("Restored {}", rel_str);
+            self.write_snapshot(&snap)?;
+            println!("Restored {} files under {}", restored_count, rel_str);
+        } else {
+            // Single file restore (original behavior)
+            let tomb = snap.tombstones.get(rel_str)
+                .with_context(|| format!("path not found in tombstones: {rel_str}"))?
+                .clone();
+
+            // Restore file bytes from blob
+            let bytes = self.cas.get(&tomb.blob)?;
+            let rel = PathBuf::from(rel_str);
+            fs::ensure_parent_dir(&self.root, &rel)?;
+            stdfs::write(self.root.join(&rel), bytes)?;
+
+            // Remove tombstone
+            snap.tombstones.remove(rel_str);
+            self.write_snapshot(&snap)?;
+
+            println!("Restored {}", rel_str);
+        }
+        
         Ok(())
     }
 
@@ -350,6 +406,271 @@ impl Chakravyuh {
         let removed = self.cas.gc(&keep)?;
         println!("GC removed {} blobs", removed);
         Ok(())
+    }
+
+    /// JSON output for status command
+    pub fn status_json(&self) -> Result<String> {
+        use crate::output::StatusOutput;
+        
+        let head = self.read_head()?;
+        let snap = self.read_snapshot(&head.head)?;
+        let pending = snap
+            .tombstones
+            .iter()
+            .filter(|(_, t)| !t.approved)
+            .count();
+
+        let output = StatusOutput {
+            workspace: self.root.display().to_string(),
+            store: self.dir.display().to_string(),
+            head: snap.id,
+            head_message: snap.message,
+            head_created_at: snap.created_at,
+            parent: snap.parent,
+            files: snap.tree.len(),
+            pending_deletes: pending,
+        };
+
+        Ok(serde_json::to_string_pretty(&output)?)
+    }
+
+    /// JSON output for log command
+    pub fn log_json(&self, n: usize) -> Result<String> {
+        use crate::output::{LogOutput, LogEntry, DeltaOutput};
+        
+        let mut entries: Vec<(DateTime<Utc>, ActionRecord)> = Vec::new();
+        for e in stdfs::read_dir(self.dir.join("actions"))? {
+            let e = e?;
+            if e.file_type()?.is_file() {
+                let bytes = stdfs::read(e.path())?;
+                if let Ok(rec) = serde_json::from_slice::<ActionRecord>(&bytes) {
+                    entries.push((rec.started_at, rec));
+                }
+            }
+        }
+        entries.sort_by_key(|(t, _)| *t);
+        entries.reverse();
+
+        let log_entries: Vec<LogEntry> = entries
+            .into_iter()
+            .take(n)
+            .map(|(_, rec)| {
+                let delta = rec.delta.as_ref().map(DeltaOutput::from_summary);
+                LogEntry {
+                    id: rec.id,
+                    started_at: rec.started_at,
+                    finished_at: rec.finished_at,
+                    tool: rec.tool,
+                    argv: rec.argv,
+                    exit_code: rec.exit_code,
+                    prev_snapshot: rec.prev_snapshot,
+                    new_snapshot: rec.new_snapshot,
+                    delta: delta.unwrap_or_else(|| DeltaOutput {
+                        added: Vec::new(),
+                        modified: Vec::new(),
+                        deleted: Vec::new(),
+                        deleted_pending: 0,
+                    }),
+                }
+            })
+            .collect();
+
+        let output = LogOutput {
+            entries: log_entries,
+        };
+
+        Ok(serde_json::to_string_pretty(&output)?)
+    }
+
+    /// JSON output for diff command
+    pub fn diff_json(&self, snapshot_opt: Option<&str>) -> Result<String> {
+        use crate::output::DiffOutput;
+        
+        let snap_id = if let Some(s) = snapshot_opt {
+            Uuid::parse_str(s).context("invalid snapshot UUID")?
+        } else {
+            self.read_head()?.head
+        };
+
+        let snap = self.read_snapshot(&snap_id)?;
+        let (added, modified, deleted) = if let Some(p) = snap.parent {
+            let parent = self.read_snapshot(&p)?;
+            let delta = compute_delta(&parent, &snap);
+            (delta.added, delta.modified, delta.deleted)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
+        let output = DiffOutput {
+            snapshot: snap.id,
+            parent: snap.parent,
+            added,
+            modified,
+            deleted,
+        };
+
+        Ok(serde_json::to_string_pretty(&output)?)
+    }
+
+    /// JSON output for run command (returns RunOutput as JSON string)
+    pub fn run_action_json(&mut self, limits: Limits, cmd: Vec<String>) -> Result<String> {
+        use crate::output::{RunOutput, DeltaOutput};
+        
+        let head = self.read_head()?;
+        let before = self.read_snapshot(&head.head)?;
+
+        // Pre-scan and store all files into CAS
+        let _ = self.snapshot_from_workspace(Some(before.id), "pre-run scan")?;
+
+        let action_id = Uuid::new_v4();
+        let started_at = Utc::now();
+        let tool = cmd.get(0).cloned().unwrap_or_else(|| "<empty>".into());
+
+        // Best-effort cgroup
+        let cg_name = format!("action-{}", action_id);
+        let mut cgroup = Cgroup::try_create(&cg_name)?;
+        if let Some(cg) = cgroup.as_ref() {
+            if let Err(e) = cg.apply_limits(limits.cpu_percent, limits.mem_mb, limits.pids) {
+                eprintln!("[warn] failed to apply cgroup limits: {e}");
+            }
+        }
+
+        // Run process
+        let child = {
+            let mut c = Command::new(&cmd[0]);
+            if cmd.len() > 1 {
+                c.args(&cmd[1..]);
+            }
+            c.current_dir(&self.root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            c.spawn().with_context(|| format!("failed to spawn {}", cmd[0]))?
+        };
+
+        if let Some(cg) = cgroup.as_ref() {
+            let _ = cg.add_pid(child.id());
+        }
+
+        let timeout = limits.timeout_s.map(Duration::from_secs);
+        let output = if let Some(t) = timeout {
+            wait_with_timeout(child, t)?
+        } else {
+            child.wait_with_output().context("failed to wait on child")?
+        };
+
+        let finished_at = Utc::now();
+        let exit_code = output.status.code();
+
+        // Create after snapshot
+        let after_snap = self.snapshot_from_workspace(Some(before.id), &format!("run: {}", cmd.join(" ")))?;
+        self.write_snapshot(&after_snap)?;
+        self.write_head(&HeadRef { head: after_snap.id })?;
+
+        // Action record with delta summary
+        let delta = compute_delta(&before, &after_snap);
+        let summary = diff::DeltaSummary::from_delta(&delta, &after_snap);
+
+        let rec = ActionRecord {
+            id: action_id,
+            started_at,
+            finished_at,
+            tool,
+            argv: cmd,
+            exit_code,
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            prev_snapshot: before.id,
+            new_snapshot: after_snap.id,
+            delta: Some(summary.clone()),
+        };
+
+        self.write_action(&rec)?;
+
+        // Cleanup cgroup best-effort
+        if let Some(cg) = cgroup.take() {
+            let _ = cg.cleanup();
+        }
+
+        let json_output = RunOutput {
+            action_id: rec.id,
+            prev_snapshot: rec.prev_snapshot,
+            new_snapshot: rec.new_snapshot,
+            exit_code: rec.exit_code,
+            stdout: rec.stdout,
+            stderr: rec.stderr,
+            delta: DeltaOutput::from_summary(&summary),
+        };
+
+        Ok(serde_json::to_string_pretty(&json_output)?)
+    }
+
+    /// Get HEAD snapshot UUID (git-like)
+    pub fn head(&self) -> Result<String> {
+        use crate::output::HeadOutput;
+        
+        let head_ref = self.read_head()?;
+        let output = HeadOutput {
+            head: head_ref.head,
+        };
+        Ok(serde_json::to_string_pretty(&output)?)
+    }
+
+    /// Show detailed snapshot information (git-like)
+    pub fn show(&self, snapshot_str: &str) -> Result<String> {
+        use crate::output::{ShowOutput, TreeEntryOutput, TombstoneOutput};
+        
+        let snap_id = Uuid::parse_str(snapshot_str).context("invalid snapshot UUID")?;
+        let snap = self.read_snapshot(&snap_id)?;
+
+        let files_count = snap.tree.len();
+        let tree: HashMap<String, TreeEntryOutput> = snap.tree
+            .into_iter()
+            .map(|(k, v)| (k, TreeEntryOutput { blob: v.blob, size: v.size }))
+            .collect();
+
+        let tombstones: Vec<TombstoneOutput> = snap.tombstones
+            .into_iter()
+            .map(|(path, t)| TombstoneOutput {
+                path,
+                blob: t.blob,
+                approved: t.approved,
+                deleted_at: t.deleted_at,
+            })
+            .collect();
+
+        let output = ShowOutput {
+            id: snap.id,
+            parent: snap.parent,
+            created_at: snap.created_at,
+            message: snap.message,
+            files: files_count,
+            tree,
+            tombstones,
+        };
+
+        Ok(serde_json::to_string_pretty(&output)?)
+    }
+
+    /// List pending deletes (git-like)
+    pub fn pending_deletes(&self) -> Result<String> {
+        use crate::output::{PendingDeletesOutput, PendingDelete};
+        
+        let head_ref = self.read_head()?;
+        let snap = self.read_snapshot(&head_ref.head)?;
+
+        let pending: Vec<PendingDelete> = snap.tombstones
+            .into_iter()
+            .filter(|(_, t)| !t.approved)
+            .map(|(path, t)| PendingDelete {
+                path,
+                blob: t.blob,
+                deleted_at: t.deleted_at,
+            })
+            .collect();
+
+        let output = PendingDeletesOutput { pending };
+        Ok(serde_json::to_string_pretty(&output)?)
     }
 
     // ---------- internal helpers ----------
@@ -425,6 +746,91 @@ impl Chakravyuh {
         let bytes = serde_json::to_vec_pretty(s)?;
         stdfs::write(self.dir.join("snapshots").join(format!("{}.json", s.id)), bytes)?;
         Ok(())
+    }
+
+    /// Write snapshot atomically: write to temp file then rename (atomic on POSIX)
+    fn write_snapshot_atomic(&self, s: &Snapshot) -> Result<()> {
+        let target = self.dir.join("snapshots").join(format!("{}.json", s.id));
+        let temp = self.dir.join("tmp").join(format!("{}.tmp", s.id));
+        
+        let bytes = serde_json::to_vec_pretty(s)?;
+        stdfs::write(&temp, bytes)?;
+        
+        // Atomic rename on POSIX systems
+        stdfs::rename(temp, target)?;
+        Ok(())
+    }
+
+    // ---------- atomic lock helpers ----------
+
+    /// Acquire advisory lock for concurrent write safety
+    fn acquire_lock(&self) -> Result<()> {
+        let lock_path = self.dir.join("LOCK");
+        let max_retries = 100;
+        let mut retries = 0;
+
+        loop {
+            match stdfs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    retries += 1;
+                    if retries >= max_retries {
+                        return Err(anyhow::anyhow!("failed to acquire lock after {} retries", max_retries));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Release advisory lock
+    fn release_lock(&self) -> Result<()> {
+        let lock_path = self.dir.join("LOCK");
+        stdfs::remove_file(lock_path)?;
+        Ok(())
+    }
+
+    // ---------- index helpers for smart diffing ----------
+
+    /// Load snapshot index (file hash tracking for fast diffs)
+    fn load_snapshot_index(&self, snapshot_id: &Uuid) -> Result<SnapshotIndex> {
+        let index_path = self.dir.join("snapshots").join(format!("{}.index.json", snapshot_id));
+        if index_path.exists() {
+            let bytes = stdfs::read(&index_path)?;
+            Ok(serde_json::from_slice(&bytes)?)
+        } else {
+            // No index yet; will be created on next snapshot
+            Ok(SnapshotIndex {
+                snapshot_id: *snapshot_id,
+                file_hashes: HashMap::new(),
+            })
+        }
+    }
+
+    /// Save snapshot index for future incremental diffs
+    fn save_snapshot_index(&self, index: &SnapshotIndex) -> Result<()> {
+        let index_path = self.dir.join("snapshots").join(format!("{}.index.json", index.snapshot_id));
+        let bytes = serde_json::to_vec_pretty(index)?;
+        stdfs::write(index_path, bytes)?;
+        Ok(())
+    }
+
+    /// Smart hash computation: use mtime + size heuristic, re-hash if changed
+    fn compute_file_hash_smart(&self, rel: &PathBuf, root: &Path) -> Result<(String, u64)> {
+        let full_path = root.join(rel);
+        let metadata = stdfs::metadata(&full_path)?;
+        let size = metadata.len();
+        
+        // For now, always hash (fallback to full scan as per MVP)
+        // Future: use mtime + size to skip unchanged files
+        let bytes = fs::read_file_bytes(root, rel)?;
+        let hash = fs::sha256_bytes(&bytes);
+        Ok((hash, size))
     }
 
     fn write_action(&self, a: &ActionRecord) -> Result<()> {
